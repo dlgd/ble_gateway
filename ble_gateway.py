@@ -301,6 +301,9 @@ class MQTTPublisher:
         # are tracked separately rather than logged as publish errors.
         self.messages_delivered = 0
         self.messages_queued_offline = 0
+        # True while the "broker offline" warning is already logged for the
+        # current outage, so one outage logs one warning, not one per message.
+        self._offline_warned = False
 
         # Configure authentication
         if auth_type == "mtls":
@@ -459,6 +462,7 @@ class MQTTPublisher:
             )
 
             if result.rc == mqtt.MQTT_ERR_SUCCESS:
+                self._offline_warned = False
                 self.logger.debug(
                     f"MQTT publish queued - Topic: {self.topic}, "
                     f"QoS: {self.qos}, "
@@ -470,10 +474,12 @@ class MQTTPublisher:
                 # reconnect. Counting this as a failure falsely suggests data
                 # loss during a transient broker outage.
                 self.messages_queued_offline += 1
-                self.logger.warning(
-                    f"{ICON_WARNING} Broker offline; message queued for redelivery "
-                    "on reconnect"
-                )
+                if not self._offline_warned:
+                    self._offline_warned = True
+                    self.logger.warning(
+                        f"{ICON_WARNING} Broker offline; messages queued for "
+                        "redelivery on reconnect"
+                    )
                 return True
             else:
                 self.logger.error(f"{ICON_ERROR} Failed to publish: {result.rc}")
