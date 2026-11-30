@@ -68,19 +68,14 @@ rm "$TEMP_SERVICE"
 
 echo -e "${GREEN}✓${NC} Service file created: $SERVICE_FILE"
 
-# Grant Bluetooth capabilities to Python binary
+# The gateway reaches BlueZ over D-Bus: the 'bluetooth' group is all it needs.
 PYTHON_BIN="$SCRIPT_DIR/venv/bin/python3"
-if [ -f "$PYTHON_BIN" ] || [ -L "$PYTHON_BIN" ]; then
-    echo "Granting Bluetooth capabilities to Python binary..."
-    # Resolve symlink to get the actual binary
-    REAL_PYTHON=$(readlink -f "$PYTHON_BIN")
-    echo "Python binary: $REAL_PYTHON"
-    setcap cap_net_raw,cap_net_admin+eip "$REAL_PYTHON"
-    echo -e "${GREEN}✓${NC} Capabilities granted to $REAL_PYTHON"
-else
+if [ ! -f "$PYTHON_BIN" ] && [ ! -L "$PYTHON_BIN" ]; then
     echo -e "${RED}Error: Python binary not found at $PYTHON_BIN${NC}"
     exit 1
 fi
+usermod -a -G bluetooth "$ACTUAL_USER"
+echo -e "${GREEN}✓${NC} Added $ACTUAL_USER to the bluetooth group"
 
 # Reload systemd
 echo "Reloading systemd daemon..."

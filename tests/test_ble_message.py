@@ -1,15 +1,12 @@
-"""Tests for BLEMessage formatting and the HCI->BLEMessage->GPRP round-trip."""
+"""Tests for BLEMessage formatting and advertising-data reconstruction."""
 
 import json
+import struct
+import uuid as uuidlib
 
-from helpers import ad_manufacturer, ad_name, ad_uuid128, build_ext_adv_report
+from helpers import ad_manufacturer, ad_name, ad_service_data16, ad_struct, ad_uuid128
 
 from ble_message import BLEMessage
-from scan_backends import (
-    build_ble_message_from_report,
-    parse_ad_structures,
-    parse_ext_adv_report,
-)
 
 MOLLEAU_UUID = "0000eff0-eff0-1212-1515-eeffd1024132"
 
@@ -43,27 +40,15 @@ def test_gprp_format_pinned():
     assert "EFF0" in parts[4].upper()
 
 
-def test_hci_report_roundtrips_to_advertising_bytes():
-    # Build the on-air AD payload, wrap as an HCI report, parse it back, build a
-    # BLEMessage and confirm GPRP reconstruction reproduces the same AD bytes.
+def test_reconstructs_on_air_advertising_bytes():
+    # GPRP reconstruction must reproduce the molleau's on-air AD bytes (same AD
+    # types and ordering: name, 128-bit UUID, manufacturer).
     ad = (
         ad_name("molleau_469430")
         + ad_uuid128(MOLLEAU_UUID)
         + ad_manufacturer(0x1234, b"\xde\xad\xbe\xef")
     )
-    pkt = build_ext_adv_report("AA:BB:CC:DD:EE:FF", -73, ad)
-    report = parse_ext_adv_report(pkt)
-    msg = build_ble_message_from_report(report)
-
-    assert msg.device_address == "AA:BB:CC:DD:EE:FF"
-    assert msg.device_name == "molleau_469430"
-    assert msg.rssi == -73
-    assert msg.service_uuids == [MOLLEAU_UUID]
-    assert msg.manufacturer_data == {0x1234: b"\xde\xad\xbe\xef"}
-
-    # The reconstructed advertising data must equal the original on-air bytes
-    # (same AD types and ordering: name, 128-bit UUID, manufacturer).
-    assert msg._reconstruct_advertising_data() == ad
+    assert _molleau_message()._reconstruct_advertising_data() == ad
 
 
 def test_service_data16_reconstructs_as_16bit_type():
@@ -83,9 +68,7 @@ def test_service_data16_reconstructs_as_16bit_type():
     raw = msg._reconstruct_advertising_data()
     assert raw[1] == 0x16  # AD type: 16-bit service data
     assert raw[0] == 1 + 2 + 3  # type + 2 UUID bytes + 3 data bytes
-    # Round-trips through the spec parser back to the same key/data.
-    parsed = parse_ad_structures(raw)
-    assert parsed["service_data"] == {key: b"\x01\x02\x03"}
+    assert raw == ad_service_data16(0xFD6F, b"\x01\x02\x03")
 
 
 def test_service_data128_reconstructs_as_128bit_type():
@@ -102,8 +85,7 @@ def test_service_data128_reconstructs_as_128bit_type():
     )
     raw = msg._reconstruct_advertising_data()
     assert raw[1] == 0x21  # AD type: 128-bit service data
-    parsed = parse_ad_structures(raw)
-    assert parsed["service_data"] == {key: b"\xaa\xbb"}
+    assert raw == ad_struct(0x21, uuidlib.UUID(key).bytes[::-1] + b"\xaa\xbb")
 
 
 def test_short_service_uuid_reconstructs_as_16bit_list():
@@ -120,8 +102,7 @@ def test_short_service_uuid_reconstructs_as_16bit_list():
     )
     raw = msg._reconstruct_advertising_data()
     assert raw[1] == 0x02  # incomplete list of 16-bit UUIDs
-    parsed = parse_ad_structures(raw)
-    assert parsed["service_uuids"] == [key]
+    assert raw == ad_struct(0x02, struct.pack("<H", 0xFD6F))
 
 
 def test_to_json_hex_encodes_bytes():

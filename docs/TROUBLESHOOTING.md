@@ -162,10 +162,9 @@ sudo hcitool lescan
 sudo usermod -a -G bluetooth $USER
 
 # Log out and back in for changes to take effect
-
-# OR grant capabilities to Python binary
-sudo setcap cap_net_raw,cap_net_admin+eip venv/bin/python3
 ```
+
+The gateway reaches BlueZ over D-Bus, so no Linux capabilities (`setcap`) are needed.
 
 ---
 

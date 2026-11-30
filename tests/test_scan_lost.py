@@ -19,8 +19,8 @@ dbus_fast = pytest.importorskip("dbus_fast")
 from dbus_fast import Message, MessageType, Variant  # noqa: E402
 
 import ble_gateway  # noqa: E402
-import scan_backends  # noqa: E402
-from scan_backends import BlueZAdapterWatch  # noqa: E402
+import bluez_scanner  # noqa: E402
+from bluez_scanner import BlueZAdapterWatch  # noqa: E402
 
 ADAPTER = "hci1"
 
@@ -111,7 +111,6 @@ def harness(monkeypatch, tmp_path):
         json.dumps(
             {
                 "gateway_mac": "AABBCCDDEEFF",
-                "scan_backend": "bluez",
                 "bluetooth_adapter": ADAPTER,
                 "mqtt": {"broker": "localhost", "port": 1883, "auth_type": "none"},
             }
@@ -215,15 +214,15 @@ def test_watch_ignores_other_interfaces_on_adapter_path():
 
 
 def test_is_bluez_error():
-    assert scan_backends._is_bluez_error(Exception("[org.bluez.Error.Failed] No discovery started"))
-    assert not scan_backends._is_bluez_error(Exception("boom"))
+    assert bluez_scanner._is_bluez_error(Exception("[org.bluez.Error.Failed] No discovery started"))
+    assert not bluez_scanner._is_bluez_error(Exception("boom"))
 
 
 def test_backend_ignores_own_stop(harness):
-    """BlueZScanBackend alone (no gateway guard): Discovering=false emitted by
+    """BlueZScanner alone (no gateway guard): Discovering=false emitted by
     our own stop() must not be reported, but a real loss before it must be."""
     lost = []
-    backend = scan_backends.BlueZScanBackend(
+    backend = bluez_scanner.BlueZScanner(
         {"bluetooth_adapter": ADAPTER}, lambda _m: None, logging.getLogger("test"),
         on_scan_lost=lost.append,
     )

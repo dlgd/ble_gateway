@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Union
 
 from ble_message import BLEMessage
-from scan_backends import create_scan_backend
+from bluez_scanner import BlueZScanner
 
 try:
     import paho.mqtt.client as mqtt
@@ -67,13 +67,8 @@ DEFAULT_TOPIC = "ble/gateway/data"
 DEFAULT_CLIENT_ID_PREFIX = "ble-gateway"
 DEFAULT_LOG_LEVEL = "WARNING"
 
-# BLE scanning defaults. Active is the only supported scanning mode.
-DEFAULT_SCANNING_MODE = "active"
-DEFAULT_DUPLICATE_FILTERING = True
-
 # Connection timeouts
 CONNECTION_TIMEOUT_SEC = 10
-DISCONNECT_TIMEOUT_SEC = 5
 STATS_LOG_INTERVAL_SEC = 10.0
 FLUSH_CHECK_INTERVAL_IMMEDIATE = 0.1
 FLUSH_CHECK_INTERVAL_BUFFERED = 1.0
@@ -84,15 +79,6 @@ FLUSH_CHECK_INTERVAL_BUFFERED = 1.0
 # deadline, the process is killed outright rather than left alive and blind.
 EXIT_SCAN_LOST = 1
 SCAN_LOST_EXIT_DEADLINE_SEC = 10.0
-
-# BLE scan backend defaults
-DEFAULT_SCAN_BACKEND = "auto"
-DEFAULT_HCI_SCAN_TYPE = "passive"
-DEFAULT_HCI_INTERVAL = 0x0060
-DEFAULT_HCI_WINDOW = 0x0060
-DEFAULT_HCI_RANDOM_ADDR = "DE:DE:DE:DE:DE:C0"
-DEFAULT_HCI_PROBE_SECONDS = 0.0
-VALID_SCAN_BACKENDS = ("bluez", "hci_coded", "auto")
 
 # Validation limits
 MAX_CLIENT_ID_LENGTH = 128
@@ -216,8 +202,7 @@ class PayloadFilter:
     def should_accept(self, msg: BLEMessage) -> bool:
         """Check if a normalized advert matches any whitelist criteria.
 
-        Operates on a backend-agnostic ``BLEMessage`` so both the BlueZ and the
-        raw-HCI scan backends are filtered identically. Note the name check uses
+        Operates on a normalized ``BLEMessage``. Note the name check uses
         ``msg.device_name`` (the name parsed from this advertisement, falling
         back to the cached name) — the same name used for GPRP reconstruction
         and V3 decryption.
@@ -299,7 +284,6 @@ class MQTTPublisher:
         self.keepalive = keepalive
         self.auth_type = auth_type
 
-        self.connected = False
         self.client = None
         self.connection_event = asyncio.Event()
 
@@ -359,13 +343,11 @@ class MQTTPublisher:
     def _on_connect(self, client, userdata, flags, rc, properties=None):
         """Callback when connection is established."""
         if rc == 0:
-            self.connected = True
             self.connection_event.set()
             self.logger.info(
                 f"{ICON_SUCCESS} Successfully connected to MQTT broker: {self.broker}:{self.port}"
             )
         else:
-            self.connected = False
             # Under CallbackAPIVersion.VERSION2 rc is a ReasonCode with MQTT5-style
             # values (e.g. 135 = Not authorized) even for v3.1.1 brokers, so the
             # old 1..5 CONNACK table mislabelled real failures. ReasonCode.__str__
@@ -374,7 +356,6 @@ class MQTTPublisher:
 
     def _on_disconnect(self, client, userdata, flags, rc, properties=None):
         """Callback when connection is lost."""
-        self.connected = False
         self.connection_event.clear()
 
         # In paho-mqtt v2.0+, rc is a ReasonCode object; in v1.x it's an int
@@ -504,7 +485,6 @@ class MQTTPublisher:
                 self.logger.info("Disconnecting from MQTT broker")
                 self.client.disconnect()
                 self.client.loop_stop()
-                self.connected = False
             except Exception as e:
                 self.logger.error(f"{ICON_ERROR} Error during disconnect: {e}")
 
@@ -682,7 +662,7 @@ class BluetoothGateway:
         signal.signal(signal.SIGTERM, signal_handler)
 
     def _on_scan_lost(self, reason: str) -> None:
-        """Scan backend callback: the BLE scan died without us stopping it."""
+        """Scanner callback: the BLE scan died without us stopping it."""
         if not self.running or self.scan_lost_reason is not None:
             return  # intentional shutdown already under way
         self.scan_lost_reason = reason
@@ -703,13 +683,11 @@ class BluetoothGateway:
         self._exit_deadline.start()
 
     def _handle_advert(self, msg: BLEMessage) -> None:
-        """Shared sink for normalized adverts from any scan backend.
+        """Sink for normalized adverts from the scanner.
 
-        Applies whitelist filtering, then buffers the message. This method must
-        only ever run on the asyncio event-loop thread: the BlueZ backend calls
-        it directly from bleak's callback (already on the loop), and the raw-HCI
-        backend marshals into it via ``loop.call_soon_threadsafe`` so the
-        ``MessageBuffer`` and stats stay single-threaded.
+        Applies whitelist filtering, then buffers the message. bleak invokes
+        this on the asyncio event-loop thread, so the ``MessageBuffer`` and
+        stats stay single-threaded.
         """
         # Apply payload filter first
         if not self.payload_filter.should_accept(msg):
@@ -812,25 +790,20 @@ class BluetoothGateway:
             return
 
         self.running = True
-        self._loop = asyncio.get_running_loop()
-        backend = None
+        scanner = None
 
         try:
-            # Build the configured scan source. Backends normalize every advert
-            # into a BLEMessage and feed it to self._handle_advert, so the
-            # filter/buffer/publish pipeline below is identical regardless of
-            # which backend (bluez / hci_coded / auto) is in use.
-            backend = create_scan_backend(
+            # The scanner normalizes every advert into a BLEMessage and feeds it
+            # to self._handle_advert (filter/buffer/publish pipeline below).
+            scanner = BlueZScanner(
                 self.config,
                 self._handle_advert,
                 self.logger,
-                loop=self._loop,
                 on_scan_lost=self._on_scan_lost,
             )
-            self.scan_backend = backend
 
             self.logger.info("Starting continuous BLE scanning...")
-            await backend.start()
+            await scanner.start()
 
             # Use a reasonable sleep interval for stats logging
             last_stats_time = time.time()
@@ -887,8 +860,8 @@ class BluetoothGateway:
                 except Exception as e:
                     self.logger.error(f"{ICON_ERROR} Error flushing message: {e}")
 
-            if backend:
-                await backend.stop()
+            if scanner:
+                await scanner.stop()
             self.publisher.disconnect()
             self.logger.info("Gateway stopped")
             self.logger.info(f"Final stats: {self.stats}")
@@ -917,7 +890,7 @@ def _normalize_mac(entry) -> str:
 def _normalize_service_uuid(entry) -> str:
     """Canonicalize a service-UUID whitelist entry to bleak's lowercase form.
 
-    Both scan backends emit lowercase canonical 128-bit UUID strings, so entries
+    bleak emits lowercase canonical 128-bit UUID strings, so entries
     must be lowercased (and 16-/32-bit short forms expanded to Base-UUID form)
     or they never match.
     """
@@ -976,77 +949,12 @@ def load_config(config_path: str) -> dict:
                 f"duplicate_filtering must be a boolean, got: {config['duplicate_filtering']}"
             )
 
-    # Validate scan backend selection.
-    if "scan_backend" in config:
-        backend = config["scan_backend"]
-        if backend not in VALID_SCAN_BACKENDS:
-            raise ValueError(
-                f"scan_backend must be one of {VALID_SCAN_BACKENDS}, got: {backend}"
-            )
-
-    # Validate raw-HCI Coded-PHY backend settings (all optional).
-    if "hci_coded" in config:
-        hci = config["hci_coded"]
-        if not isinstance(hci, dict):
-            raise ValueError(f"hci_coded must be an object, got: {type(hci).__name__}")
-        if "dev_id" in hci and (not isinstance(hci["dev_id"], int) or hci["dev_id"] < 0):
-            raise ValueError(
-                f"hci_coded.dev_id must be a non-negative integer, got: {hci['dev_id']}"
-            )
-        if "scan_type" in hci and hci["scan_type"] not in ("active", "passive"):
-            raise ValueError(
-                f"hci_coded.scan_type must be 'active' or 'passive', got: {hci['scan_type']}"
-            )
-        if "phy" in hci and str(hci["phy"]).lower() not in ("1m", "coded"):
-            raise ValueError(
-                f"hci_coded.phy must be '1m' or 'coded', got: {hci['phy']}"
-            )
-        for key in ("interval", "window"):
-            if key in hci and (not isinstance(hci[key], int) or not 0 < hci[key] <= 0xFFFF):
-                raise ValueError(
-                    f"hci_coded.{key} must be an integer in 1..65535, got: {hci.get(key)}"
-                )
-        if "interval" in hci and "window" in hci and hci["window"] > hci["interval"]:
-            raise ValueError(
-                f"hci_coded.window ({hci['window']}) must be <= interval ({hci['interval']})"
-            )
-        if "random_address" in hci:
-            addr = hci["random_address"]
-            parts = addr.split(":") if isinstance(addr, str) else []
-            if len(parts) != 6 or any(len(p) != 2 for p in parts):
-                raise ValueError(
-                    f"hci_coded.random_address must be 'XX:XX:XX:XX:XX:XX', got: {addr}"
-                )
-            try:
-                # Validate every octet is hex, not just the first — otherwise a
-                # bad octet like 'ZZ' only blows up later in _random_addr_le()
-                # during scan startup.
-                octets = [int(p, 16) for p in parts]
-                msb = octets[0]
-            except ValueError as e:
-                raise ValueError(
-                    f"hci_coded.random_address has invalid hex: {addr}"
-                ) from e
-            # Static random address: the two most-significant bits must be 0b11,
-            # else the controller rejects LE Set Random Address / scan enable.
-            if (msb & 0xC0) != 0xC0:
-                raise ValueError(
-                    "hci_coded.random_address must be a static random address "
-                    f"(top two bits of the first octet set to 1), got: {addr}"
-                )
-        if "power_on_at_shutdown" in hci and not isinstance(
-            hci["power_on_at_shutdown"], bool
-        ):
-            raise ValueError(
-                "hci_coded.power_on_at_shutdown must be a boolean, got: "
-                f"{hci['power_on_at_shutdown']}"
-            )
-        probe = hci.get("probe_seconds")
-        if "probe_seconds" in hci and (
-            not isinstance(probe, (int, float)) or probe < 0
-        ):
-            raise ValueError(
-                f"hci_coded.probe_seconds must be a non-negative number, got: {probe}"
+    # The raw-HCI Coded-PHY backend was removed; BlueZ is the only scanner.
+    for key in ("scan_backend", "hci_coded"):
+        if key in config:
+            logging.getLogger("BLEGateway").warning(
+                f"Config key '{key}' is no longer supported and is ignored "
+                "(the gateway always scans via BlueZ)"
             )
 
     # Normalize whitelist entries so formatting/case differences don't silently

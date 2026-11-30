@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """BLE range / signal-quality measurement tool.
 
-Drives the *same* scan backend the gateway uses (``create_scan_backend`` from
-``scan_backends.py``), records every received advert's RSSI for a fixed window,
+Drives the *same* BlueZ scanner the gateway uses (``BlueZScanner`` from
+``bluez_scanner.py``), records every received advert's RSSI for a fixed window,
 and reports the metrics that actually determine usable range:
 
 * ``rate_hz``     — adverts received per second. The single best field metric:
@@ -20,17 +20,9 @@ Two modes:
   Capture one (location x mounting) cell and append a CSV row. Both labels are
   free text: --mounting names the cable under test, --distance names the spot
   (a room name, or a distance like '10m'):
-      sudo venv/bin/python tools/rssi_range_test.py \
+      venv/bin/python tools/rssi_range_test.py \
           --mounting cable-3m --distance kitchen --secs 120 --interval 1.2 \
           --out range_data.csv
-
-  Compare LE Coded PHY vs 1M PHY at one spot (two back-to-back windows). The
-  molleau advertises both, but its 1M set uses a rotating RPA, so filter by
-  --name (stable across PHYs), NOT the Coded --target MAC:
-      sudo venv/bin/python tools/rssi_range_test.py \
-          --mounting cable --distance kitchen --phy both --name Molleau \
-          --secs 120 --interval 0.2 --config range_test_coded.config.json \
-          --out phy_data.csv
 
   Aggregate a CSV across repeats and compare each mounting to a baseline:
       venv/bin/python tools/rssi_range_test.py --analyze range_data.csv \
@@ -38,16 +30,16 @@ Two modes:
 
 Notes
 -----
-* The ``hci_coded`` backend takes exclusive control of the adapter, so capture
-  needs CAP_NET_RAW + CAP_NET_ADMIN — run it with ``sudo``.
-* This controller can't scan 1M and Coded at once, so ``--phy both`` runs them
-  sequentially (Coded then 1M) and writes one CSV row per PHY. In --analyze,
-  when >1 PHY is present, each mounting×PHY becomes its own comparison series
-  (e.g. 'cable/coded' vs 'cable/1m').
+* BlueZ scans LE 1M and Coded PHY together, so new rows are logged with
+  ``phy=1m+coded``. Older CSVs may hold per-PHY rows ('coded' / '1m') from the
+  removed raw-HCI backend; in --analyze, when >1 PHY is present, each
+  mounting×PHY becomes its own comparison series (e.g. 'cable/coded').
+* The molleau's 1M set advertises from a rotating RPA, so its MAC differs from
+  the Coded identity MAC. With --name, the busiest matching address is used.
 * Capture forces ``duplicate_filtering=False`` so *every* advert is counted
   (otherwise the controller collapses repeats and rate/PDR are meaningless).
   Override with ``--keep-config-dedup`` if you really want config behaviour.
-* Config (backend, adapter, service-UUID whitelist) is loaded from
+* Config (adapter, service-UUID whitelist) is loaded from
   ``config.json`` so you measure the exact link the gateway uses. The whitelist
   keeps you from counting your neighbour's beacons.
 """
@@ -66,7 +58,10 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scan_backends import create_scan_backend  # noqa: E402
+from bluez_scanner import BlueZScanner  # noqa: E402
+
+# BlueZ always scans both primary PHYs; recorded in the CSV 'phy' column.
+SCAN_PHY_LABEL = "1m+coded"
 
 CSV_FIELDS = [
     "timestamp_iso",
@@ -105,13 +100,12 @@ async def capture(args, config, logger):
             return
         records[msg.device_address.upper()].append((time.monotonic(), msg.rssi))
 
-    phy = (config.get("hci_coded") or {}).get("phy", "?")
-    backend = create_scan_backend(config, on_advert, logger, loop=asyncio.get_event_loop())
+    scanner = BlueZScanner(config, on_advert, logger)
     logger.info(
         f"Scanning {args.secs}s  (mounting={args.mounting}, "
-        f"location={args.distance}, phy={phy})"
+        f"location={args.distance})"
     )
-    await backend.start()
+    await scanner.start()
     start = time.monotonic()
     try:
         # Sleep in small slices so a Ctrl-C is responsive and we can show a
@@ -128,12 +122,12 @@ async def capture(args, config, logger):
             print(f"  ... {seen} adverts", end="\r", flush=True)
     finally:
         elapsed = time.monotonic() - start
-        await backend.stop()
+        await scanner.stop()
         print()
     return records, elapsed
 
 
-def summarize(records, args, phy, elapsed):
+def summarize(records, args, elapsed):
     """Pick the target device and compute its stats."""
     if not records:
         return None, "no adverts received"
@@ -160,7 +154,7 @@ def summarize(records, args, phy, elapsed):
     rssis = [r for _, r in samples]
     times = sorted(t for t, _ in samples)
     count = len(samples)
-    # Divide by the measured window, not the nominal args.secs, so backend
+    # Divide by the measured window, not the nominal args.secs, so scanner
     # start/stop latency and slice granularity don't skew the comparison.
     rate_hz = count / elapsed if elapsed > 0 else 0.0
 
@@ -184,7 +178,7 @@ def summarize(records, args, phy, elapsed):
         "timestamp_iso": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "mounting": args.mounting,
         "location": args.distance,
-        "phy": phy,
+        "phy": SCAN_PHY_LABEL,
         "secs": args.secs,
         "target": addr,
         "count": count,
@@ -410,12 +404,9 @@ def main():
     ap.add_argument("--secs", type=int, default=120, help="scan window (default 120)")
     ap.add_argument("--interval", type=float,
                     help="sensor advertising interval in seconds (enables PDR)")
-    ap.add_argument("--phy", choices=["coded", "1m", "both"], default="coded",
-                    help="primary PHY to scan. 'both' runs two back-to-back "
-                         "windows (Coded then 1M) and logs a row for each")
     ap.add_argument("--target", help="only count this device MAC. NOTE: the "
                     "molleau's 1M set uses a rotating RPA, so its MAC differs "
-                    "from the Coded identity MAC — prefer --name for --phy both")
+                    "from the Coded identity MAC")
     ap.add_argument("--name", help="only count devices whose name contains this "
                     "string (e.g. 'Molleau'); works across both PHYs")
     ap.add_argument("--config", default="config.json", help="gateway config file")
@@ -443,30 +434,14 @@ def main():
         # Count every advert, not just payload-distinct ones.
         config["duplicate_filtering"] = False
 
-    phys = ["coded", "1m"] if args.phy == "both" else [args.phy]
-    if args.phy == "both" and not args.name:
-        logger.warning("--phy both without --name: the 1M set uses a rotating "
-                       "RPA, so --target won't match it. Use --name (e.g. "
-                       "--name Molleau) for a fair cross-PHY comparison.")
-    failures = 0
-    for phy in phys:
-        # Point the hci_coded backend at this PHY for the run.
-        hc = dict(config.get("hci_coded") or {})
-        hc["phy"] = phy
-        config["hci_coded"] = hc
-
-        records, elapsed = asyncio.run(capture(args, config, logger))
-        row, err = summarize(records, args, phy, elapsed)
-        if err:
-            logger.error(f"[phy={phy}] {err}")
-            failures += 1
-            continue
-        print_row(row)
-        append_csv(args.out, row)
-        print(f"\nAppended to {args.out}")
-
-    if failures == len(phys):
+    records, elapsed = asyncio.run(capture(args, config, logger))
+    row, err = summarize(records, args, elapsed)
+    if err:
+        logger.error(err)
         sys.exit(1)
+    print_row(row)
+    append_csv(args.out, row)
+    print(f"\nAppended to {args.out}")
 
 
 if __name__ == "__main__":
