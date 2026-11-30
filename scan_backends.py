@@ -142,6 +142,13 @@ _MULTIPHY_REJECTION_MARKERS = (
     "not supported",
 )
 
+# BlueZ D-Bus names watched to detect a lost scan (adapter unplugged/reset).
+_BLUEZ_ADAPTER_IFACE = "org.bluez.Adapter1"
+_DBUS_OBJECT_MANAGER_IFACE = "org.freedesktop.DBus.ObjectManager"
+_DBUS_PROPERTIES_IFACE = "org.freedesktop.DBus.Properties"
+# Bound on bleak's StopDiscovery so a dead adapter can't stall shutdown.
+_SCANNER_STOP_TIMEOUT_SEC = 5.0
+
 
 # ---------------------------------------------------------------------------
 # Pure parsers (no sockets, no bleak) — unit-testable
@@ -344,11 +351,15 @@ class ScanBackend(abc.ABC):
         on_advert: Callable[[BLEMessage], None],
         logger: logging.Logger,
         loop: Optional[asyncio.AbstractEventLoop] = None,
+        on_scan_lost: Optional[Callable[[str], None]] = None,
     ):
         self.config = config
         self.on_advert = on_advert
         self.logger = logger
         self.loop = loop
+        # Called (on the loop thread) with a reason if the scan dies under us.
+        # Only the bluez backend reports it; hci_coded recovers on its own.
+        self.on_scan_lost = on_scan_lost
 
     @abc.abstractmethod
     async def start(self) -> None:
@@ -359,12 +370,158 @@ class ScanBackend(abc.ABC):
         """Stop scanning and release resources. Best-effort, must not raise."""
 
 
+class BlueZAdapterWatch:
+    """Watch BlueZ D-Bus signals for the loss of an adapter's scan.
+
+    Reports (once) through ``on_lost(reason)`` when, for ``/org/bluez/<adapter>``:
+
+    * ObjectManager.InterfacesRemoved drops the adapter (dongle unplugged/reset);
+    * Adapter1.Powered becomes false;
+    * Adapter1.Discovering becomes false (only if ``watch_discovering``).
+
+    BlueZ only emits Discovering=false when the last discovery client stops or
+    the adapter goes down — kernel-side discovery restarts are silent — so it
+    is a reliable "our scan is gone" signal while we hold a discovery session.
+    Uses its own system-bus connection: no bleak internals, no privileges.
+    """
+
+    def __init__(
+        self,
+        adapter: str,
+        on_lost: Callable[[str], None],
+        logger: logging.Logger,
+        watch_discovering: bool = True,
+    ):
+        self.adapter = adapter
+        self.adapter_path = f"/org/bluez/{adapter}"
+        self.on_lost = on_lost
+        self.logger = logger
+        self.watch_discovering = watch_discovering
+        self._bus = None
+        self._fired = False
+
+    def lost_reason(self, msg) -> Optional[str]:
+        """Return why the scan is lost if ``msg`` says so, else None."""
+        if msg.member == "InterfacesRemoved":
+            if msg.interface != _DBUS_OBJECT_MANAGER_IFACE:
+                return None
+            path, interfaces = msg.body[0], msg.body[1]
+            if path == self.adapter_path and _BLUEZ_ADAPTER_IFACE in interfaces:
+                return f"adapter {self.adapter} removed"
+            return None
+
+        if msg.member == "PropertiesChanged":
+            if msg.interface != _DBUS_PROPERTIES_IFACE or msg.path != self.adapter_path:
+                return None
+            iface, changed = msg.body[0], msg.body[1]
+            if iface != _BLUEZ_ADAPTER_IFACE:
+                return None
+            powered = changed.get("Powered")
+            if powered is not None and powered.value is False:
+                return f"{self.adapter} Powered=false"
+            discovering = changed.get("Discovering")
+            if (
+                self.watch_discovering
+                and discovering is not None
+                and discovering.value is False
+            ):
+                return f"{self.adapter} Discovering=false"
+        return None
+
+    def handle_message(self, msg) -> None:
+        """dbus_fast message handler. Must return None (don't claim the message)."""
+        if self._fired:
+            return
+        try:
+            reason = self.lost_reason(msg)
+        except Exception as e:  # pragma: no cover - malformed signal body
+            self.logger.debug(f"Ignoring unexpected BlueZ signal {msg.member}: {e}")
+            return
+        if reason:
+            self._fired = True
+            self.on_lost(reason)
+
+    async def start(self) -> None:
+        from dbus_fast import BusType, Message, MessageType
+        from dbus_fast.aio import MessageBus
+
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        try:
+            bus.add_message_handler(self.handle_message)
+            rules = (
+                "type='signal',sender='org.bluez',"
+                f"interface='{_DBUS_OBJECT_MANAGER_IFACE}',member='InterfacesRemoved'",
+                "type='signal',sender='org.bluez',"
+                f"interface='{_DBUS_PROPERTIES_IFACE}',member='PropertiesChanged',"
+                f"path='{self.adapter_path}'",
+            )
+            for rule in rules:
+                reply = await bus.call(
+                    Message(
+                        destination="org.freedesktop.DBus",
+                        path="/org/freedesktop/DBus",
+                        interface="org.freedesktop.DBus",
+                        member="AddMatch",
+                        signature="s",
+                        body=[rule],
+                    )
+                )
+                if reply.message_type == MessageType.ERROR:
+                    raise RuntimeError(f"AddMatch failed: {reply.error_name} {reply.body}")
+        except BaseException:
+            bus.disconnect()
+            raise
+        self._bus = bus
+
+    def stop(self) -> None:
+        if self._bus is not None:
+            try:
+                self._bus.disconnect()
+            except Exception:  # pragma: no cover - defensive
+                pass
+            self._bus = None
+
+
+def _is_bluez_error(exc: Exception) -> bool:
+    """True for org.bluez.Error.* failures (e.g. BleakDBusError on a dead adapter)."""
+    name = getattr(exc, "dbus_error", None) or str(exc)
+    return "org.bluez.Error." in name
+
+
 class BlueZScanBackend(ScanBackend):
     """The existing bleak/BlueZ scanner, wrapped as a ScanBackend."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._scanner = None
+        self._watch: Optional[BlueZAdapterWatch] = None
+        self._stopping = False
+
+    def _on_watch_lost(self, reason: str) -> None:
+        # Our own stop() makes BlueZ emit Discovering=false: not a loss.
+        if self._stopping or self.on_scan_lost is None:
+            return
+        self.on_scan_lost(reason)
+
+    async def _start_watch(self, scanning_mode: str) -> None:
+        # bleak scans the first adapter when none is configured; that is hci0
+        # on a normal Pi. Passive mode uses an advertisement monitor, not a
+        # discovery session, so Discovering says nothing about our scan there.
+        adapter = self.config.get("bluetooth_adapter") or "hci0"
+        watch = BlueZAdapterWatch(
+            adapter,
+            self._on_watch_lost,
+            self.logger,
+            watch_discovering=(scanning_mode == "active"),
+        )
+        try:
+            await watch.start()
+        except Exception as e:
+            # Don't refuse to scan over a monitoring feature; the external
+            # watchdog still covers us.
+            self.logger.warning(f"Cannot watch BlueZ adapter {adapter} for scan loss: {e}")
+            return
+        self._watch = watch
 
     def _detection_callback(self, device, advertisement) -> None:
         # bleak invokes this on the event-loop thread, so calling on_advert
@@ -439,14 +596,37 @@ class BlueZScanBackend(ScanBackend):
             **scanner_kwargs,
         )
         self.logger.info(f"Scan backend: bluez (mode={scanning_mode})")
-        await self._scanner.start()
+        self._stopping = False
+        # Subscribe before starting so there is no window where a loss is missed.
+        await self._start_watch(scanning_mode)
+        try:
+            await self._scanner.start()
+        except BaseException:
+            self._stop_watch()
+            raise
+
+    def _stop_watch(self) -> None:
+        if self._watch is not None:
+            self._watch.stop()
+            self._watch = None
 
     async def stop(self) -> None:
+        self._stopping = True
+        self._stop_watch()
         if self._scanner is not None:
             try:
-                await self._scanner.stop()
-            except Exception as e:  # pragma: no cover - defensive
-                self.logger.warning(f"Error stopping bleak scanner: {e}")
+                await asyncio.wait_for(self._scanner.stop(), _SCANNER_STOP_TIMEOUT_SEC)
+            except asyncio.TimeoutError:
+                self.logger.warning(
+                    f"bleak scanner did not stop within {_SCANNER_STOP_TIMEOUT_SEC:.0f}s; "
+                    "continuing shutdown"
+                )
+            except Exception as e:
+                if _is_bluez_error(e):
+                    # Expected when the adapter vanished: nothing left to stop.
+                    self.logger.info(f"Ignoring BlueZ error stopping scanner: {e}")
+                else:
+                    self.logger.warning(f"Error stopping bleak scanner: {e}")
             self._scanner = None
 
 
@@ -766,7 +946,11 @@ class AutoScanBackend(ScanBackend):
     async def start(self) -> None:
         self.loop = self.loop or asyncio.get_running_loop()
         bluez = BlueZScanBackend(
-            self.config, self.on_advert, self.logger, loop=self.loop
+            self.config,
+            self.on_advert,
+            self.logger,
+            loop=self.loop,
+            on_scan_lost=self.on_scan_lost,
         )
         self._active = bluez
         try:
@@ -815,13 +999,15 @@ def create_scan_backend(
     on_advert: Callable[[BLEMessage], None],
     logger: logging.Logger,
     loop: Optional[asyncio.AbstractEventLoop] = None,
+    on_scan_lost: Optional[Callable[[str], None]] = None,
 ) -> ScanBackend:
     """Build the scan backend selected by ``config['scan_backend']``."""
     backend = config.get("scan_backend", DEFAULT_SCAN_BACKEND)
+    kwargs = {"loop": loop, "on_scan_lost": on_scan_lost}
     if backend == "bluez":
-        return BlueZScanBackend(config, on_advert, logger, loop=loop)
+        return BlueZScanBackend(config, on_advert, logger, **kwargs)
     if backend == "hci_coded":
-        return HciCodedScanBackend(config, on_advert, logger, loop=loop)
+        return HciCodedScanBackend(config, on_advert, logger, **kwargs)
     if backend == "auto":
-        return AutoScanBackend(config, on_advert, logger, loop=loop)
+        return AutoScanBackend(config, on_advert, logger, **kwargs)
     raise ValueError(f"Unknown scan_backend: {backend}")

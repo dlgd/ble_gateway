@@ -16,6 +16,7 @@ import platform
 import signal
 import ssl
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -76,6 +77,13 @@ DISCONNECT_TIMEOUT_SEC = 5
 STATS_LOG_INTERVAL_SEC = 10.0
 FLUSH_CHECK_INTERVAL_IMMEDIATE = 0.1
 FLUSH_CHECK_INTERVAL_BUFFERED = 1.0
+
+# Exit code when the BLE scan is lost (adapter reset/unplugged), so systemd's
+# Restart= brings the service back with a fresh scan. If the shutdown that
+# follows (final flush, scanner stop, MQTT disconnect) takes longer than the
+# deadline, the process is killed outright rather than left alive and blind.
+EXIT_SCAN_LOST = 1
+SCAN_LOST_EXIT_DEADLINE_SEC = 10.0
 
 # BLE scan backend defaults
 DEFAULT_SCAN_BACKEND = "auto"
@@ -647,6 +655,10 @@ class BluetoothGateway:
         )
 
         self.running = False
+        # Set when the scan dies under us; run() then returns and main() exits
+        # non-zero so systemd restarts the service.
+        self.scan_lost_reason: Optional[str] = None
+        self._exit_deadline: Optional[threading.Timer] = None
         self.stats = {
             "devices_seen": 0,
             "messages_filtered": 0,
@@ -668,6 +680,27 @@ class BluetoothGateway:
 
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
+
+    def _on_scan_lost(self, reason: str) -> None:
+        """Scan backend callback: the BLE scan died without us stopping it."""
+        if not self.running or self.scan_lost_reason is not None:
+            return  # intentional shutdown already under way
+        self.scan_lost_reason = reason
+        self.logger.error(
+            f"{ICON_ERROR} BLE scan lost ({reason}): exiting so systemd restarts the service"
+        )
+        self.running = False
+
+        def _force_exit():
+            self.logger.error(
+                f"{ICON_ERROR} Shutdown took over {SCAN_LOST_EXIT_DEADLINE_SEC:.0f}s "
+                "after scan loss; forcing exit"
+            )
+            os._exit(EXIT_SCAN_LOST)
+
+        self._exit_deadline = threading.Timer(SCAN_LOST_EXIT_DEADLINE_SEC, _force_exit)
+        self._exit_deadline.daemon = True
+        self._exit_deadline.start()
 
     def _handle_advert(self, msg: BLEMessage) -> None:
         """Shared sink for normalized adverts from any scan backend.
@@ -788,7 +821,11 @@ class BluetoothGateway:
             # filter/buffer/publish pipeline below is identical regardless of
             # which backend (bluez / hci_coded / auto) is in use.
             backend = create_scan_backend(
-                self.config, self._handle_advert, self.logger, loop=self._loop
+                self.config,
+                self._handle_advert,
+                self.logger,
+                loop=self._loop,
+                on_scan_lost=self._on_scan_lost,
             )
             self.scan_backend = backend
 
@@ -859,6 +896,8 @@ class BluetoothGateway:
                 f"MQTT delivery: confirmed={self.publisher.messages_delivered}, "
                 f"queued_while_offline={self.publisher.messages_queued_offline}"
             )
+            if self._exit_deadline is not None:
+                self._exit_deadline.cancel()
 
 
 def _normalize_mac(entry) -> str:
@@ -1160,6 +1199,9 @@ Configuration file format: See config.example.json
     except Exception as e:
         logger.error(f"Fatal error: {e}", exc_info=(args.log_level == "DEBUG"))
         sys.exit(1)
+
+    if gateway.scan_lost_reason is not None:
+        sys.exit(EXIT_SCAN_LOST)
 
 
 if __name__ == "__main__":
