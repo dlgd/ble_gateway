@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Exit when the BlueZ scan is lost** (`bluez` backend, and `auto` while on
+  bluez). If the adapter drops off USB (replug, reflash, firmware watchdog),
+  the scan died silently and the forwarder kept running with MQTT up but
+  forwarding nothing (seen for 21 h on a gateway). The backend now watches the
+  configured adapter over BlueZ D-Bus (`InterfacesRemoved`, `Powered=false`,
+  `Discovering=false` in active mode). If one of these happens without the
+  forwarder stopping the scan itself, it logs `BLE scan lost (<reason>)`,
+  flushes the buffer and exits with code 1, so systemd restarts it. A 10 s
+  deadline force-exits if shutdown hangs. Stopping bleak on a dead adapter now
+  ignores `org.bluez.Error.*` and is capped at 5 s.
+
 ### Added
 - **Pluggable scan backends** via the `scan_backend` config key (`bluez` /
   `hci_coded` / `auto`, default `auto`):
