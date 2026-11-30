@@ -8,10 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- **Exit when the BlueZ scan is lost** (`bluez` backend, and `auto` while on
-  bluez). If the adapter drops off USB (replug, reflash, firmware watchdog),
+- **Exit when the BlueZ scan is lost**. If the adapter drops off USB (replug, reflash, firmware watchdog),
   the scan died silently and the forwarder kept running with MQTT up but
-  forwarding nothing (seen for 21 h on a gateway). The backend now watches the
+  forwarding nothing (seen for 21 h on a gateway). The scanner now watches the
   configured adapter over BlueZ D-Bus (`InterfacesRemoved`, `Powered=false`,
   `Discovering=false` in active mode). If one of these happens without the
   forwarder stopping the scan itself, it logs `BLE scan lost (<reason>)`,
@@ -20,33 +19,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignores `org.bluez.Error.*` and is capped at 5 s.
 
 ### Added
-- **Pluggable scan backends** via the `scan_backend` config key (`bluez` /
-  `hci_coded` / `auto`, default `auto`):
-  - `hci_coded` — a raw HCI-User-Channel scanner that scans **LE Coded PHY only**
-    (`Scanning_PHYs=0x04`), for Nordic SoftDevice-Controller firmware that cannot
-    scan 1M+Coded together (which the Linux kernel always requests). It brings the
-    adapter down via the `HCIDEVDOWN` ioctl (no `btmgmt` dependency), binds
-    `HCI_CHANNEL_USER`, runs the recv loop in a worker thread, and marshals
-    adverts onto the asyncio loop. Validated against an nRF52840 dongle (Nordic
-    SDC), receiving the Coded-PHY meter at ~9 reports/s. Configurable via an
-    `hci_coded` block (`dev_id`, `scan_type`, `interval`, `window`,
-    `random_address`, `power_on_at_shutdown`, `probe_seconds`).
-  - `auto` tries `bluez` and falls back to `hci_coded` on the multi-PHY rejection
-    pattern.
-  - The advert source is the only thing that changes — filtering, buffering, and
-    MQTT publishing are identical across backends.
 - `duplicate_filtering` config option (default `true`) to suppress duplicate
   advertisement report data at BlueZ, reducing host-ward report volume in active
   scanning.
 
 ### Changed
-- Refactored the scanner into a `ScanBackend` interface; `BLEMessage` moved to
-  `ble_message.py` and the backends live in `scan_backends.py`. `PayloadFilter`
-  now filters on the normalized `BLEMessage` (the name whitelist matches the
-  advertised name, falling back to the cached name) so all backends are filtered
-  identically.
+- The scanner lives in `bluez_scanner.py` (`BlueZScanner`) and `BLEMessage`
+  moved to `ble_message.py`. `PayloadFilter` now filters on the normalized
+  `BLEMessage` (the name whitelist matches the advertised name, falling back to
+  the cached name).
+- The systemd unit no longer grants `CAP_NET_RAW`/`CAP_NET_ADMIN`, and
+  `install-service.sh` adds the service user to the `bluetooth` group instead of
+  running `setcap`: BlueZ is reached over D-Bus and needs no capabilities.
 
 ### Removed
+- **The raw-HCI `hci_coded` and `auto` scan backends** (briefly on `main`, never
+  released). The gateway always scans through BlueZ; the `scan_backend` and
+  `hci_coded` config keys are ignored with a warning. `tools/rssi_range_test.py`
+  now runs on BlueZ (1M and Coded together) and lost `--phy`;
+  `tools/hci_live_test.py` is gone.
 - **Passive scanning mode** (`scanning_mode: "passive"`) and all `or_patterns`
   / `AdvertisementMonitor` handling.
 

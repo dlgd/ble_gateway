@@ -1,5 +1,9 @@
 # BLE Range Test — Dongle & Mounting Comparison
 
+> **Note (2026-11-30):** the `hci_coded` backend used here has since been removed; the
+> gateway always scans through BlueZ (1M and Coded together). The "keep `hci_coded` in
+> production" recommendation below no longer applies. The hardware findings still hold.
+
 **Date:** 2026-08-10
 **Data:** `10082026_data.csv` (15 runs, 120 s each) on `molleau-gateway-athena-001`
 **Tool:** `tools/rssi_range_test.py`, `hci_coded` backend, passive scan at 100 % duty cycle

@@ -28,8 +28,8 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=/home/pi/opt/ble_gateway
 
-# Grant Bluetooth capabilities
-AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+# No capabilities needed: bleak reaches BlueZ over D-Bus. The service user
+# must be in the 'bluetooth' group (install-service.sh adds it).
 
 # Logging
 StandardOutput=journal

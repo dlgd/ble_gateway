@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Normalized BLE advertisement message.
 
-`BLEMessage` is the single advert shape produced by every scan backend
-(BlueZ/bleak or raw-HCI Coded-PHY) and consumed by the buffering/publishing
-pipeline. Keeping it in its own module lets both `ble_gateway` and
-`scan_backends` import it without a circular dependency, and lets the raw-HCI
-parsers be unit-tested without pulling in bleak/BlueZ.
+`BLEMessage` is the advert shape produced by the BlueZ scanner and consumed by
+the buffering/publishing pipeline. Keeping it in its own module lets both
+`ble_gateway` and `bluez_scanner` import it without a circular dependency, and
+keeps it unit-testable without bleak/BlueZ.
 """
 
 import json
@@ -17,7 +16,6 @@ from typing import Dict, List, Optional, Tuple
 BLE_UUID_TYPE_INCOMPLETE_16 = 0x02
 BLE_UUID_TYPE_INCOMPLETE_32 = 0x04
 BLE_UUID_TYPE_INCOMPLETE_128 = 0x06
-BLE_UUID_TYPE_COMPLETE_128 = 0x07  # AD type: complete list of 128-bit service UUIDs
 BLE_TYPE_NAME_COMPLETE = 0x09  # AD type: complete local name (device serial for V3)
 BLE_TYPE_MANUFACTURER_DATA = 0xFF
 BLE_TYPE_SERVICE_DATA_16BIT = 0x16
